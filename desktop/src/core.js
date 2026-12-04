@@ -20,20 +20,27 @@ function week(s) {
   return minutes(s);
 }
 
-// limit: { percent, resetsAt (ms epoch or null) } or null. A window past its reset shows 0 %.
-function line(tag, limit, nowMs, remaining) {
-  if (!limit) return `${tag}: – % –`;
-  const pct = `${Math.round(limit.percent)} %`;
-  if (limit.resetsAt == null) return `${tag}: ${pct} –`;
-  if (limit.resetsAt <= nowMs) return `${tag}: 0 % –`;
+// The number part of a line: "27", "0" once the window has reset, "–" without data.
+function pctText(limit, nowMs) {
+  if (!limit) return '–';
+  if (limit.resetsAt != null && limit.resetsAt <= nowMs) return '0';
+  return String(Math.round(limit.percent));
+}
+
+// limit: { percent, resetsAt (ms epoch or null) } or null.
+// `width` right-aligns the number so the time column lines up between the two lines.
+function line(tag, limit, nowMs, remaining, width = 0) {
+  const num = pctText(limit, nowMs);
+  const pct = `${num.padStart(width)} %`;
+  if (!limit || limit.resetsAt == null || limit.resetsAt <= nowMs) return `${tag}: ${pct} –`;
   return `${tag}: ${pct} ${remaining((limit.resetsAt - nowMs) / 1000)}`;
 }
 
 function lines(usage, nowMs) {
-  return {
-    s: line('S', usage && usage.session, nowMs, session),
-    w: line('W', usage && usage.week, nowMs, week),
-  };
+  const s = usage && usage.session;
+  const w = usage && usage.week;
+  const width = Math.max(pctText(s, nowMs).length, pctText(w, nowMs).length);
+  return { s: line('S', s, nowMs, session, width), w: line('W', w, nowMs, week, width) };
 }
 
 // Usage endpoint: { five_hour: { utilization, resets_at: ISO }, seven_day: {...} }

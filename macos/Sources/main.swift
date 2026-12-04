@@ -31,12 +31,27 @@ enum Fmt {
         "\(min(59, max(0, Int(ceil(s / 60)))))m"
     }
 
-    static func line(_ tag: String, _ limit: Limit?, now: Date, remaining: (TimeInterval) -> String) -> String {
-        guard let limit else { return "\(tag): – % –" }
-        let pct = "\(Int(limit.percent.rounded())) %"
-        guard let reset = limit.resetsAt else { return "\(tag): \(pct) –" }
-        if reset <= now { return "\(tag): 0 % –" } // window has reset; shown until fresh data arrives
+    /// The number part of a line: "27", "0" once the window has reset, "–" without data.
+    static func pctText(_ limit: Limit?, now: Date) -> String {
+        guard let limit else { return "–" }
+        if let reset = limit.resetsAt, reset <= now { return "0" }
+        return "\(Int(limit.percent.rounded()))"
+    }
+
+    /// `width` right-aligns the number so the time column lines up between the two lines.
+    static func line(_ tag: String, _ limit: Limit?, now: Date, width: Int = 0, remaining: (TimeInterval) -> String) -> String {
+        let num = pctText(limit, now: now)
+        let pct = String(repeating: " ", count: max(0, width - num.count)) + num + " %"
+        guard let limit, let reset = limit.resetsAt else { return "\(tag): \(pct) –" }
+        if reset <= now { return "\(tag): \(pct) –" } // window has reset; shown until fresh data arrives
         return "\(tag): \(pct) \(remaining(reset.timeIntervalSince(now)))"
+    }
+
+    /// Both lines, with the numbers padded to the same width.
+    static func pair(_ usage: Usage, now: Date) -> (session: String, week: String) {
+        let w = max(pctText(usage.session, now: now).count, pctText(usage.week, now: now).count)
+        return (line("S", usage.session, now: now, width: w, remaining: session),
+                line("W", usage.week, now: now, width: w, remaining: week))
     }
 
     static func parseDate(_ s: String) -> Date? {
@@ -221,6 +236,13 @@ if args.contains("--selftest") {
     } else { failed += 1; print("FAIL local parse") }
     let localNoSession = #"{"t": 1, "rate_limits": {"seven_day": {"used_percentage": 5, "resets_at": 1796932800}}}"#
     check("local missing window = 0 %", "\(Local.parse(Data(localNoSession.utf8))?.usage.session?.percent ?? -1)", "0.0")
+    let aligned = Fmt.pair(Usage(session: Limit(percent: 27, resetsAt: now.addingTimeInterval(2 * h + 30)),
+                                 week: Limit(percent: 5, resetsAt: now.addingTimeInterval(6 * d + 30))), now: now)
+    check("align s", aligned.session, "S: 27 % 2h")
+    check("align w", aligned.week, "W:  5 % 6d")
+    let alignedNil = Fmt.pair(Usage(session: nil, week: Limit(percent: 100, resetsAt: nil)), now: now)
+    check("align nil s", alignedNil.session, "S:   – % –")
+    check("align nil w", alignedNil.week, "W: 100 % –")
     check("line nil", Fmt.line("W", nil, now: now, remaining: Fmt.week), "W: – % –")
     check("date frac", String(Fmt.parseDate("2025-11-04T04:59:59.943648+00:00") != nil), "true")
     check("date plain", String(Fmt.parseDate("2025-11-04T04:59:59Z") != nil), "true")
@@ -451,8 +473,9 @@ final class Controller: NSObject, NSWindowDelegate {
 
     func render() {
         let now = Date()
-        sessionLabel.stringValue = Fmt.line("S", usage.session, now: now, remaining: Fmt.session)
-        weekLabel.stringValue = Fmt.line("W", usage.week, now: now, remaining: Fmt.week)
+        let text = Fmt.pair(usage, now: now)
+        sessionLabel.stringValue = text.session
+        weekLabel.stringValue = text.week
         let alpha: CGFloat = stale ? 0.45 : 1
         sessionLabel.alphaValue = alpha
         weekLabel.alphaValue = alpha

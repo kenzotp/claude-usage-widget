@@ -30,6 +30,14 @@ test('line', () => {
   assert.strictEqual(core.line('S', { percent: 40, resetsAt: now - 5000 }, now, core.session), 'S: 0 % –');
   assert.strictEqual(core.line('S', { percent: 40, resetsAt: null }, now, core.session), 'S: 40 % –');
   assert.strictEqual(core.line('W', null, now, core.week), 'W: – % –');
+})
+
+test('lines align the time column', () => {
+  const now = 1_000_000_000_000;
+  const l = core.lines({ session: { percent: 27, resetsAt: now + (2 * H + 30) * 1000 }, week: { percent: 5, resetsAt: now + (6 * D + 30) * 1000 } }, now);
+  assert.strictEqual(l.s, 'S: 27 % 2h');
+  assert.strictEqual(l.w, 'W:  5 % 6d');
+  assert.strictEqual(core.lines({ session: null, week: { percent: 100, resetsAt: null } }, now).s, 'S:   – % –');
 });
 
 test('parseEndpoint', () => {

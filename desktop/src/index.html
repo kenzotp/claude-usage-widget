@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<style>
+  :root { color-scheme: light dark; --fg: #fff; --fill: rgba(28, 28, 30, 0.38); --edge: rgba(255, 255, 255, 0.18); }
+  @media (prefers-color-scheme: light) { :root { --fg: #111; --fill: rgba(245, 245, 247, 0.42); --edge: rgba(0, 0, 0, 0.12); } }
+  html, body { margin: 0; background: transparent; overflow: hidden; user-select: none; -webkit-user-select: none; }
+  #box { display: inline-block; padding: 6px 11px; border-radius: 11px; background: var(--fill); border: 1px solid var(--edge);
+         font: 500 12px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace; color: var(--fg);
+         text-shadow: 0 0 2px rgba(0, 0, 0, 0.35); white-space: pre; cursor: default; }
+  #box.stale { opacity: 0.45; }
+</style>
+</head>
+<body>
+<div id="box"><div id="s">S: – % –</div><div id="w">W: – % –</div></div>
+<script src="renderer.js"></script>
+</body>
+</html>

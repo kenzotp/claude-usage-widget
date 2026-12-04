@@ -1,0 +1,16 @@
+{
+  "name": "claude-usage-widget-desktop",
+  "version": "0.1.0",
+  "description": "Always-on-top usage widget for Claude (Windows and Linux, experimental)",
+  "private": true,
+  "license": "MIT",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "demo": "electron . --demo",
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1"
+  }
+}

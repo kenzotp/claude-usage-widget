@@ -10,7 +10,7 @@ mkdir -p "$HOME/Applications"
 rm -rf "$dest"
 cp -R "build/Usage Widget.app" "$dest"
 mkdir -p "$HOME/.local/share/usage-widget"
-cp statusline-hook.sh "$HOME/.local/share/usage-widget/statusline-hook.sh"
+cp ../hooks/statusline-hook.sh "$HOME/.local/share/usage-widget/statusline-hook.sh"
 "$dest/Contents/MacOS/UsageWidget" --login on
 open "$dest"
 echo "Installed: $dest"

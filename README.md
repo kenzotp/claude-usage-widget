@@ -2,6 +2,10 @@
 
 A small macOS widget that stays on top of your windows and shows how much of your Claude limits you have used. Two lines of text on clear glass. No bars, rings or buttons.
 
+![The widget over a desktop wallpaper, showing S: 27 % 2h and W: 5 % 6d](docs/screenshot.png)
+
+The two lines look like this:
+
 ```
 S: 13 % 2h
 W: 20 % 3d
@@ -43,7 +47,7 @@ Claude Code can hand your usage to a status-line command. The widget uses that f
 
 The script prints nothing and saves the usage to `~/.claude/usage-widget/rate_limits.json`. If you already have a status line, call the script from yours.
 
-It updates after each message in a terminal Claude Code session. It does not run in `claude -p`, and it did not run for a desktop app session in my test. The field is documented for Pro, Max and Ultra plans. It also worked on a Team plan.
+It updates after each message in a terminal Claude Code session. It does not run in `claude -p`, and sessions in the Claude desktop app may not run it. The field is documented for Pro, Max and Ultra plans. It was also present on a Team plan.
 
 ### Usage endpoint (fallback)
 

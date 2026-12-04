@@ -8,7 +8,7 @@
   "scripts": {
     "start": "electron .",
     "demo": "electron . --demo",
-    "test": "node --test test/",
+    "test": "node --test",
     "dist": "electron-builder"
   },
   "devDependencies": {

@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: macos/build.sh
+      - run: macos/build/"Usage Widget.app"/Contents/MacOS/UsageWidget --selftest
+      - run: ditto -c -k --keepParent "macos/build/Usage Widget.app" Claude-Usage-Widget-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: Claude-Usage-Widget-macOS.zip
+
+  desktop:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            flag: --win
+            glob: desktop/dist/*.exe
+            name: windows
+          - os: ubuntu-latest
+            flag: --linux
+            glob: desktop/dist/*.AppImage
+            name: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: desktop
+      - run: npm test
+        working-directory: desktop
+      - run: npx electron-builder ${{ matrix.flag }} --publish never
+        working-directory: desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.glob }}
+
+  publish:
+    needs: [mac, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

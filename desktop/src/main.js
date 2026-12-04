@@ -34,7 +34,8 @@ function setLaunchAtLogin(on) {
   if (process.platform === 'linux') {
     if (!on) return fs.rmSync(autostartFile, { force: true });
     fs.mkdirSync(path.dirname(autostartFile), { recursive: true });
-    const exec = app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`;
+    // An AppImage runs from a temporary mount, so autostart must point at the AppImage file itself.
+    const exec = process.env.APPIMAGE ? `"${process.env.APPIMAGE}"` : app.isPackaged ? `"${process.execPath}"` : `"${process.execPath}" "${app.getAppPath()}"`;
     fs.writeFileSync(autostartFile, `[Desktop Entry]\nType=Application\nName=Claude Usage Widget\nExec=${exec}\n`);
   } else {
     app.setLoginItemSettings({ openAtLogin: on });

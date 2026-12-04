@@ -8,9 +8,39 @@
   "scripts": {
     "start": "electron .",
     "demo": "electron . --demo",
-    "test": "node --test test/"
+    "test": "node --test test/",
+    "dist": "electron-builder"
   },
   "devDependencies": {
-    "electron": "^45.6.1"
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "author": "kenzotp",
+  "homepage": "https://github.com/kenzotp/claude-usage-widget",
+  "build": {
+    "appId": "io.github.kenzotp.claude-usage-widget",
+    "productName": "Claude Usage Widget",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Utility"
+    }
   }
 }

@@ -251,6 +251,27 @@ if args.contains("--selftest") {
         check("parse s", "\(u.session?.percent ?? -1)", "6.0")
         check("parse w nil reset", String(u.week?.resetsAt == nil), "true")
     } else { failed += 1; print("FAIL parse") }
+    do {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        func at(_ s: Double) -> Date { t0.addingTimeInterval(s) }
+        var p = Pacer()
+        check("pacer starts with a heartbeat fetch", String(p.shouldFetch(now: at(0), dataAt: .distantPast, activity: nil)), "true")
+        p.attempted(now: at(0)); p.succeeded()
+        check("no activity, no fetch", String(p.shouldFetch(now: at(300), dataAt: at(0), activity: nil)), "false")
+        check("activity inside interval waits", String(p.shouldFetch(now: at(60), dataAt: at(0), activity: at(50))), "false")
+        check("activity after interval fetches", String(p.shouldFetch(now: at(130), dataAt: at(0), activity: at(100))), "true")
+        check("fresh local data suppresses the fetch", String(p.shouldFetch(now: at(200), dataAt: at(195), activity: at(190))), "false")
+        check("heartbeat after 15 min", String(p.shouldFetch(now: at(901), dataAt: at(0), activity: nil)), "true")
+        let wait = p.failed(now: at(1000), rateLimited: true, retryAfter: 3600)
+        check("429 wait honors Retry-After", String(Int(wait)), "3600")
+        check("429 doubles the interval", String(Int(p.interval)), "240")
+        check("ban blocks activity fetches", String(p.shouldFetch(now: at(2000), dataAt: at(0), activity: at(1900))), "false")
+        check("manual refresh blocked in ban", String(p.canRefreshManually(now: at(2000))), "false")
+        check("ban ends", String(p.shouldFetch(now: at(4700), dataAt: at(0), activity: at(4600))), "true")
+        p.attempted(now: at(4700))
+        for _ in 0..<8 { p.succeeded() }
+        check("8 successes halve the interval", String(Int(p.interval)), "120")
+    }
     print(failed == 0 ? "selftest ok" : "selftest FAILED (\(failed))")
     exit(failed == 0 ? 0 : 1)
 }
@@ -283,6 +304,85 @@ if let i = args.firstIndex(of: "--login") {
     exit(0)
 }
 
+// MARK: - Pacing: when to ask the endpoint
+
+/// Claude Code writes a transcript on every message, whichever app or editor runs it (desktop app, VS Code, terminal).
+/// The newest write is the last time Claude was used, so usage only needs a fresh look after that.
+enum Activity {
+    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+
+    static func newest() -> Date? {
+        let fm = FileManager.default
+        guard let projects = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
+        var newest: Date?
+        for project in projects {
+            let keys: [URLResourceKey] = [.contentModificationDateKey]
+            guard let files = try? fm.contentsOfDirectory(at: project, includingPropertiesForKeys: keys) else { continue }
+            for f in files where f.pathExtension == "jsonl" {
+                if let d = (try? f.resourceValues(forKeys: Set(keys)))?.contentModificationDate, d > (newest ?? .distantPast) { newest = d }
+            }
+        }
+        return newest
+    }
+}
+
+/// The endpoint rate-limits hard and publishes no limit, so the widget adapts: it asks only after Claude was used
+/// (at most once per `interval`), plus a slow heartbeat for usage elsewhere (phone, web). A 429 doubles `interval`
+/// and starts a wait; steady successes shrink it again.
+struct Pacer {
+    static let base: TimeInterval = 120
+    static let heartbeat: TimeInterval = 900
+    static let maxInterval: TimeInterval = 1800
+
+    var interval: TimeInterval = Pacer.base
+    var banUntil = Date.distantPast
+    var nextFetch = Date.distantPast // error back-off and in-flight guard
+    var lastAttempt = Date.distantPast
+    var successStreak = 0
+    var failures = 0
+
+    /// `dataAt`: when the numbers on screen were measured. `activity` is only evaluated when everything else allows a fetch.
+    func shouldFetch(now: Date, dataAt: Date, activity: @autoclosure () -> Date?) -> Bool {
+        if now < banUntil || now < nextFetch { return false }
+        let last = max(lastAttempt, dataAt)
+        if now.timeIntervalSince(lastAttempt) >= interval, let a = activity(), a > last.addingTimeInterval(10) { return true }
+        return now.timeIntervalSince(last) >= Pacer.heartbeat
+    }
+
+    mutating func attempted(now: Date) {
+        lastAttempt = now
+        nextFetch = now.addingTimeInterval(20)
+    }
+
+    mutating func succeeded() {
+        failures = 0
+        nextFetch = .distantPast
+        successStreak += 1
+        if successStreak >= 8, interval > Pacer.base {
+            interval = max(Pacer.base, interval / 2)
+            successStreak = 0
+        }
+    }
+
+    /// Returns how long to wait before the next try.
+    mutating func failed(now: Date, rateLimited: Bool, retryAfter: TimeInterval?) -> TimeInterval {
+        failures += 1
+        successStreak = 0
+        var wait = min(120, 30 * Double(failures)) // other errors: retry soon, requests are cheap
+        if rateLimited {
+            interval = min(Pacer.maxInterval, max(Pacer.base, interval) * 2)
+            wait = max(wait, 300, retryAfter ?? 0)
+            banUntil = now.addingTimeInterval(wait)
+        }
+        nextFetch = now.addingTimeInterval(wait)
+        return wait
+    }
+
+    func canRefreshManually(now: Date) -> Bool {
+        now >= banUntil && now.timeIntervalSince(lastAttempt) > 60
+    }
+}
+
 // MARK: - Window
 
 final class Panel: NSPanel {
@@ -308,13 +408,18 @@ final class Controller: NSObject, NSWindowDelegate {
     let weekLabel = Controller.makeLabel()
     var usage = Usage()
     var stale = false
-    var failures = 0
-    var banUntil = Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: "banUntil")) // survives restarts
-    var lastAttempt = Date.distantPast
+    var lastError: FetchError?
+    var inFlight = false
     var dataAt = Date.distantPast // when the numbers on screen were measured
-    var nextFetch = Date.distantPast
     let originKey = "windowOrigin"
-    static let pollInterval: TimeInterval = 300 // the endpoint rate-limits hard: 30 s polling earned a 1 h ban
+    var pacer: Pacer = {
+        var p = Pacer()
+        let d = UserDefaults.standard
+        p.banUntil = Date(timeIntervalSince1970: d.double(forKey: "banUntil")) // wait survives restarts
+        let i = d.double(forKey: "pollInterval")
+        if i >= Pacer.base { p.interval = min(i, Pacer.maxInterval) }
+        return p
+    }()
     var activity: NSObjectProtocol?
 
     static func makeLabel() -> Label {
@@ -390,18 +495,20 @@ final class Controller: NSObject, NSWindowDelegate {
 
     func buildMenu() -> NSMenu {
         let m = NSMenu()
+        let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        status.tag = 1
         let refresh = NSMenuItem(title: "Refresh now", action: #selector(refreshNow), keyEquivalent: "")
         refresh.target = self
         let login = NSMenuItem(title: "Launch at login", action: #selector(toggleLogin(_:)), keyEquivalent: "")
         login.target = self
         let quit = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-        m.addItem(refresh); m.addItem(login); m.addItem(.separator()); m.addItem(quit)
+        m.addItem(status); m.addItem(.separator()); m.addItem(refresh); m.addItem(login); m.addItem(.separator()); m.addItem(quit)
         m.delegate = self
         return m
     }
 
     func start() {
-        nextFetch = max(Date(), banUntil)
         if let cached = Cache.load() { usage = cached; stale = true } // shown dimmed until the first fetch succeeds
         // Opt out of App Nap so the timers keep firing while the widget sits unattended.
         Log.write("started")
@@ -418,8 +525,8 @@ final class Controller: NSObject, NSWindowDelegate {
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.tick() }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, Date() >= self.banUntil else { return }
-            self.nextFetch = Date().addingTimeInterval(5)
+            guard let self, Date() >= self.pacer.banUntil else { return }
+            self.pacer.nextFetch = Date().addingTimeInterval(5) // look again soon after wake, unless in a rate-limit wait
         }
         tick()
     }
@@ -438,36 +545,38 @@ final class Controller: NSObject, NSWindowDelegate {
         } else if let local = Local.read(), local.at > dataAt {
             usage = local.usage; dataAt = local.at; stale = false
             Cache.save(local.usage)
-        } else if Date() >= nextFetch, Date().timeIntervalSince(dataAt) >= Controller.pollInterval {
-            // Only ask the endpoint when the local data is older than one poll interval.
-            nextFetch = Date().addingTimeInterval(20) // guard against double fetch while in flight
-            lastAttempt = Date()
-            Source.fetch { [weak self] result in
-                DispatchQueue.main.async { self?.handle(result) }
-            }
+        } else if !inFlight, pacer.shouldFetch(now: Date(), dataAt: dataAt, activity: Activity.newest()) {
+            fetchNow()
         }
         render()
     }
 
+    func fetchNow() {
+        inFlight = true
+        pacer.attempted(now: Date())
+        Source.fetch { [weak self] result in
+            DispatchQueue.main.async { self?.handle(result) }
+        }
+    }
+
     func handle(_ result: Result<Usage, FetchError>) {
+        inFlight = false
         switch result {
         case .success(let u):
-            if failures > 0 { Log.write("fetch ok again after \(failures) failure(s)") }
-            usage = u; stale = false; failures = 0; dataAt = Date()
+            if pacer.failures > 0 { Log.write("fetch ok again after \(pacer.failures) failure(s)") }
+            usage = u; stale = false; lastError = nil; dataAt = Date()
             Cache.save(u)
-            nextFetch = Date().addingTimeInterval(Controller.pollInterval)
+            pacer.succeeded()
         case .failure(let e):
-            stale = true; failures += 1
-            // Keep the last values, dimmed. Back off, longer after rate limiting.
-            var wait = min(120.0, 30.0 * Double(failures)) // errors other than 429: retry quickly, requests are cheap
-            if case .rateLimited(let ra) = e {
-                wait = max(wait, 300, ra ?? 0)
-                banUntil = Date().addingTimeInterval(wait)
-                UserDefaults.standard.set(banUntil.timeIntervalSince1970, forKey: "banUntil")
-            }
-            nextFetch = Date().addingTimeInterval(wait)
-            Log.write("fetch failed (#\(failures)): \(e); next try in \(Int(wait)) s")
+            stale = true; lastError = e
+            var limited = false, retryAfter: TimeInterval?
+            if case .rateLimited(let ra) = e { limited = true; retryAfter = ra }
+            let wait = pacer.failed(now: Date(), rateLimited: limited, retryAfter: retryAfter) // keep last values, dimmed
+            Log.write("fetch failed (#\(pacer.failures)): \(e); next try in \(Int(wait)) s, interval \(Int(pacer.interval)) s")
         }
+        let d = UserDefaults.standard
+        d.set(pacer.banUntil.timeIntervalSince1970, forKey: "banUntil")
+        d.set(pacer.interval, forKey: "pollInterval")
         render()
     }
 
@@ -495,9 +604,8 @@ final class Controller: NSObject, NSWindowDelegate {
 
     @objc func refreshNow() {
         // Manual refresh is allowed at most once a minute and never during a rate-limit wait.
-        guard Date() >= banUntil, Date().timeIntervalSince(lastAttempt) > 60 else { return }
-        nextFetch = .distantPast
-        tick()
+        guard !inFlight, pacer.canRefreshManually(now: Date()) else { return }
+        fetchNow()
     }
 
     @objc func toggleLogin(_ item: NSMenuItem) {
@@ -511,7 +619,19 @@ final class Controller: NSObject, NSWindowDelegate {
 }
 
 extension Controller: NSMenuDelegate {
+    func statusText(now: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        if demo { return "Demo numbers" }
+        if case .noToken? = lastError { return "Sign in to Claude Code to see your numbers" }
+        if now < pacer.banUntil { return "Rate limited, trying again at \(f.string(from: pacer.banUntil))" }
+        if lastError != nil { return "Can't reach Claude, trying again soon" }
+        if dataAt > .distantPast { return "Updated \(f.string(from: dataAt))" }
+        return "Waiting for data"
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.item(withTag: 1)?.title = statusText()
         menu.items.first { $0.action == #selector(toggleLogin(_:)) }?.state =
             SMAppService.mainApp.status == .enabled ? .on : .off
     }

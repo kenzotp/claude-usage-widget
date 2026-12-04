@@ -32,7 +32,7 @@ It has a translucent fill instead of glass. Drag to move it, right-click for the
 
 ## Where the numbers come from
 
-Claude Code can pass your usage to a status-line command, which needs no network. Add this to `~/.claude/settings.json`, using the script for your system from the `hooks` folder (`statusline-hook.sh` on macOS and Linux, `statusline-hook.ps1` on Windows):
+Claude Code in the terminal can pass your usage to a status-line command, which needs no network and is the fastest source. Add this to `~/.claude/settings.json`, using the script for your system from the `hooks` folder (`statusline-hook.sh` on macOS and Linux, `statusline-hook.ps1` on Windows):
 
 ```json
 "statusLine": { "type": "command", "command": "/path/to/claude-usage-widget/hooks/statusline-hook.sh" }
@@ -40,9 +40,11 @@ Claude Code can pass your usage to a status-line command, which needs no network
 
 On macOS, `install.sh` also copies the script to `~/.local/share/usage-widget/statusline-hook.sh`. On Windows, start the command with `powershell -NoProfile -File`.
 
-It updates after each message in a terminal Claude Code session. Anthropic documents the field for Pro, Max and Ultra plans. It also appeared on a Team plan.
+It updates after each message in a terminal session, but not in the desktop app. Anthropic documents the field for Pro, Max and Ultra plans. It also appeared on a Team plan.
 
-When that data is missing or older than 5 minutes, the widget asks Anthropic's usage endpoint instead, using your Claude Code login. It asks at most every 5 minutes, because that endpoint rate-limits hard. The widget waits as long as the server says and dims stale numbers.
+Without the hook, the widget asks Anthropic's usage endpoint, using your Claude Code login. It asks right after you used Claude, whether that was the desktop app, VS Code or the terminal, at most every 2 minutes, plus a slow check every 15 minutes. That endpoint rate-limits hard, so the widget slows itself down after a rejection, waits as long as the server says and dims stale numbers.
+
+Right-click the widget to see why the numbers are old.
 
 ## Uninstall
 

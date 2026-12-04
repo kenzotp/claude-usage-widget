@@ -58,20 +58,24 @@ test('parseLocal handles BOM and missing windows', () => {
   assert.strictEqual(core.parseLocal('{"t":1}'), null);
 });
 
-function harness({ local = null, fetchImpl } = {}) {
+function harness({ local = null, activity = null, fetchImpl } = {}) {
   const clock = { t: 1_000_000_000_000 };
   const calls = { fetch: 0, logs: [] };
   const store = { cache: null, banUntil: 0 };
+  const h = { clock, calls, store, activity, local };
   const io = {
     now: () => clock.t,
-    readLocal: () => local,
+    readLocal: () => h.local,
+    activityAt: () => h.activity,
     fetchEndpoint: async () => { calls.fetch++; return fetchImpl(); },
     log: (m) => calls.logs.push(m),
   };
-  return { clock, calls, store, tracker: new Tracker({ io, store, save: () => {} }) };
+  h.tracker = new Tracker({ io, store, save: () => {} });
+  return h;
 }
 
 const usage = (p) => ({ session: { percent: p, resetsAt: null }, week: { percent: p, resetsAt: null } });
+const limited = () => { const e = new Error('HTTP 429'); e.rateLimited = true; e.retryAfter = 3600; throw e; };
 
 test('tracker: prefers fresh local data and does not call the endpoint', async () => {
   const h = harness({ local: { usage: usage(27), at: 1_000_000_000_000 - 1000 }, fetchImpl: () => usage(99) });
@@ -80,35 +84,82 @@ test('tracker: prefers fresh local data and does not call the endpoint', async (
   assert.strictEqual(h.tracker.usage.session.percent, 27);
 });
 
-test('tracker: falls back to the endpoint, then waits 5 minutes', async () => {
+test('tracker: first run fetches once (heartbeat), then waits for activity', async () => {
   const h = harness({ fetchImpl: () => usage(10) });
   await h.tracker.tick();
   assert.strictEqual(h.calls.fetch, 1);
-  h.clock.t += 60_000;
+  h.clock.t += 300_000;
+  await h.tracker.tick(); // no activity
+  assert.strictEqual(h.calls.fetch, 1);
+});
+
+test('tracker: activity triggers a fetch, at most once per interval', async () => {
+  const h = harness({ fetchImpl: () => usage(10) });
+  await h.tracker.tick();
+  h.clock.t += 30_000; h.activity = h.clock.t - 1000; // used Claude, but interval (120 s) not over
   await h.tracker.tick();
   assert.strictEqual(h.calls.fetch, 1);
-  h.clock.t += 300_000;
+  h.clock.t += 100_000; h.activity = h.clock.t - 1000;
   await h.tracker.tick();
   assert.strictEqual(h.calls.fetch, 2);
 });
 
-test('tracker: a 429 starts a wait that blocks ticks and manual refresh', async () => {
-  const h = harness({ fetchImpl: () => { const e = new Error('HTTP 429'); e.rateLimited = true; e.retryAfter = 3600; throw e; } });
+test('tracker: fresh local data suppresses the activity fetch', async () => {
+  const h = harness({ fetchImpl: () => usage(10) });
+  await h.tracker.tick();
+  h.clock.t += 200_000;
+  h.local = { usage: usage(30), at: h.clock.t - 5000 };
+  h.activity = h.clock.t - 8000;
+  await h.tracker.tick();
+  await h.tracker.tick();
+  assert.strictEqual(h.calls.fetch, 1);
+  assert.strictEqual(h.tracker.usage.session.percent, 30);
+});
+
+test('tracker: heartbeat after 15 minutes without activity', async () => {
+  const h = harness({ fetchImpl: () => usage(10) });
+  await h.tracker.tick();
+  h.clock.t += 901_000;
+  await h.tracker.tick();
+  assert.strictEqual(h.calls.fetch, 2);
+});
+
+test('tracker: a 429 waits as told, doubles the interval, blocks manual refresh', async () => {
+  const h = harness({ fetchImpl: limited });
   await h.tracker.tick();
   assert.strictEqual(h.store.banUntil, h.clock.t + 3_600_000);
+  assert.strictEqual(h.tracker.interval, 240_000);
   assert.ok(h.tracker.lines().stale);
-  h.clock.t += 400_000;
+  h.clock.t += 400_000; h.activity = h.clock.t - 1000;
   await h.tracker.tick();
   await h.tracker.refreshNow();
   assert.strictEqual(h.calls.fetch, 1);
+  assert.match(h.tracker.statusText(), /^Rate limited, trying again at \d\d:\d\d$/);
 });
 
-test('tracker: cached numbers show as stale and survive a restart without a request during a ban', async () => {
+test('tracker: 8 successes shrink the interval again', async () => {
+  const h = harness({ fetchImpl: () => usage(10) });
+  h.tracker.interval = 480_000;
+  for (let i = 0; i < 8; i++) { h.clock.t += 1_000_000; await h.tracker.fetchNow(); }
+  assert.strictEqual(h.tracker.interval, 240_000);
+});
+
+test('tracker: cached numbers show as stale and a restart during a ban makes no request', async () => {
   const clock = { t: 5_000_000_000_000 };
   const store = { cache: usage(42), banUntil: clock.t + 1_000_000 };
   let fetched = 0;
-  const t = new Tracker({ io: { now: () => clock.t, readLocal: () => null, fetchEndpoint: async () => { fetched++; return usage(1); }, log() {} }, store, save() {} });
+  const t = new Tracker({ io: { now: () => clock.t, readLocal: () => null, activityAt: () => clock.t, fetchEndpoint: async () => { fetched++; return usage(1); }, log() {} }, store, save() {} });
   assert.ok(t.lines().stale);
   await t.tick();
   assert.strictEqual(fetched, 0);
+});
+
+test('tracker: status text', async () => {
+  const h = harness({ fetchImpl: () => usage(10) });
+  assert.strictEqual(h.tracker.statusText(), 'Waiting for data');
+  await h.tracker.tick();
+  assert.match(h.tracker.statusText(), /^Updated \d\d:\d\d$/);
+  const h2 = harness({ fetchImpl: () => { throw new Error('no Claude Code login found (ENOENT)'); } });
+  await h2.tracker.tick();
+  assert.strictEqual(h2.tracker.statusText(), 'Sign in to Claude Code to see your numbers');
 });

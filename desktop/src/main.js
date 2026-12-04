@@ -92,6 +92,8 @@ ipcMain.on('drag-end', () => { dragOffset = null; const [x, y] = win.getPosition
 ipcMain.on('resize', (_e, { w, h }) => { if (w > 0 && h > 0) win.setContentSize(Math.ceil(w), Math.ceil(h)); });
 ipcMain.on('context-menu', () => {
   Menu.buildFromTemplate([
+    { label: DEMO ? 'Demo numbers' : tracker.statusText(), enabled: false },
+    { type: 'separator' },
     { label: 'Refresh now', enabled: !DEMO, click: () => tracker.refreshNow().then(push) },
     { label: 'Launch at login', type: 'checkbox', checked: launchAtLogin(), click: (i) => setLaunchAtLogin(i.checked) },
     { type: 'separator' },
@@ -103,7 +105,7 @@ app.whenReady().then(() => {
   if (process.platform === 'darwin') app.dock.hide();
   if (!DEMO) {
     tracker = new Tracker({
-      io: { now: Date.now, readLocal: sources.readLocal, fetchEndpoint: sources.fetchEndpoint, log },
+      io: { now: Date.now, readLocal: sources.readLocal, activityAt: sources.activityAt, fetchEndpoint: sources.fetchEndpoint, log },
       store: state,
       save: saveState,
     });

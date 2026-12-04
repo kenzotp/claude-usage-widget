@@ -7,6 +7,27 @@ const core = require('./core');
 
 const LOCAL_FILE = path.join(os.homedir(), '.claude', 'usage-widget', 'rate_limits.json');
 
+// Claude Code writes a transcript on every message, whichever app or editor runs it. The newest write is the
+// last time Claude was used.
+const PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
+
+function activityAt() {
+  let newest = null;
+  try {
+    for (const dir of fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })) {
+      if (!dir.isDirectory()) continue;
+      for (const f of fs.readdirSync(path.join(PROJECTS_DIR, dir.name))) {
+        if (!f.endsWith('.jsonl')) continue;
+        try {
+          const m = fs.statSync(path.join(PROJECTS_DIR, dir.name, f)).mtimeMs;
+          if (newest == null || m > newest) newest = m;
+        } catch {}
+      }
+    }
+  } catch {}
+  return newest;
+}
+
 function readLocal() {
   try { return core.parseLocal(fs.readFileSync(LOCAL_FILE, 'utf8')); } catch { return null; }
 }
@@ -45,4 +66,4 @@ async function fetchEndpoint() {
   return usage;
 }
 
-module.exports = { readLocal, fetchEndpoint, LOCAL_FILE };
+module.exports = { readLocal, fetchEndpoint, activityAt, LOCAL_FILE };

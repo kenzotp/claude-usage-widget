@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const core = require('../src/core');
 const { Tracker } = require('../src/tracker');
+const sources = require('../src/sources');
 
 const H = 3600, D = 86400;
 
@@ -40,15 +41,6 @@ test('lines align the time column', () => {
   assert.strictEqual(core.lines({ session: null, week: { percent: 100, resetsAt: null } }, now).s, 'S:   – % –');
 });
 
-test('parseEndpoint', () => {
-  const u = core.parseEndpoint('{"five_hour":{"utilization":6.0,"resets_at":"2025-11-04T04:59:59.943648+00:00"},"seven_day":{"utilization":35.0,"resets_at":null}}');
-  assert.strictEqual(u.session.percent, 6);
-  assert.ok(Number.isFinite(u.session.resetsAt));
-  assert.strictEqual(u.week.resetsAt, null);
-  assert.strictEqual(core.parseEndpoint('{"x":1}'), null);
-  assert.strictEqual(core.parseEndpoint('nope'), null);
-});
-
 test('parseLocal handles BOM and missing windows', () => {
   const text = '﻿{"t": 1796372710.39, "rate_limits": {"five_hour": {"used_percentage": 27, "resets_at": 1796382600}}}';
   const l = core.parseLocal(text);
@@ -58,16 +50,30 @@ test('parseLocal handles BOM and missing windows', () => {
   assert.strictEqual(core.parseLocal('{"t":1}'), null);
 });
 
-function harness({ local = null, activity = null, fetchImpl } = {}) {
+test('parseProbe reads the rate_limit_event and converts to percent and ms', () => {
+  const out = [
+    '{"type":"system"}',
+    '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.13,"resetsAt":1796519400},"seven_day":{"utilization":0.36,"resetsAt":1796932800}}}}',
+    '{"type":"result"}',
+  ].join('\n');
+  const u = sources.parseProbe(out);
+  assert.strictEqual(Math.round(u.session.percent), 13);
+  assert.strictEqual(Math.round(u.week.percent), 36);
+  assert.strictEqual(u.week.resetsAt, 1796932800 * 1000);
+  assert.strictEqual(sources.parseProbe('{"type":"result","is_error":true}'), null);
+  assert.strictEqual(sources.parseProbe(''), null);
+});
+
+function harness({ local = null, activity = null, probeImpl } = {}) {
   const clock = { t: 1_000_000_000_000 };
-  const calls = { fetch: 0, logs: [] };
-  const store = { cache: null, banUntil: 0 };
+  const calls = { probe: 0, logs: [] };
+  const store = { cache: null };
   const h = { clock, calls, store, activity, local };
   const io = {
     now: () => clock.t,
     readLocal: () => h.local,
     activityAt: () => h.activity,
-    fetchEndpoint: async () => { calls.fetch++; return fetchImpl(); },
+    probe: async () => { calls.probe++; return probeImpl(); },
     log: (m) => calls.logs.push(m),
   };
   h.tracker = new Tracker({ io, store, save: () => {} });
@@ -75,91 +81,76 @@ function harness({ local = null, activity = null, fetchImpl } = {}) {
 }
 
 const usage = (p) => ({ session: { percent: p, resetsAt: null }, week: { percent: p, resetsAt: null } });
-const limited = () => { const e = new Error('HTTP 429'); e.rateLimited = true; e.retryAfter = 3600; throw e; };
 
-test('tracker: prefers fresh local data and does not call the endpoint', async () => {
-  const h = harness({ local: { usage: usage(27), at: 1_000_000_000_000 - 1000 }, fetchImpl: () => usage(99) });
+test('tracker: fresh local data is used and no probe runs', async () => {
+  const h = harness({ local: { usage: usage(27), at: 1_000_000_000_000 - 1000 }, probeImpl: () => usage(99) });
   await h.tracker.tick();
-  assert.strictEqual(h.calls.fetch, 0);
+  assert.strictEqual(h.calls.probe, 0);
   assert.strictEqual(h.tracker.usage.session.percent, 27);
 });
 
-test('tracker: first run fetches once (heartbeat), then waits for activity', async () => {
-  const h = harness({ fetchImpl: () => usage(10) });
+test('tracker: an old status-line file is ignored', async () => {
+  const h = harness({ local: { usage: usage(27), at: 1_000_000_000_000 - 3_600_000 }, probeImpl: () => usage(40) });
   await h.tracker.tick();
-  assert.strictEqual(h.calls.fetch, 1);
-  h.clock.t += 300_000;
+  assert.strictEqual(h.tracker.usage.session.percent, 40);
+});
+
+test('tracker: first run probes once (heartbeat), then waits for activity', async () => {
+  const h = harness({ probeImpl: () => usage(10) });
+  await h.tracker.tick();
+  assert.strictEqual(h.calls.probe, 1);
+  h.clock.t += 600_000;
   await h.tracker.tick(); // no activity
-  assert.strictEqual(h.calls.fetch, 1);
+  assert.strictEqual(h.calls.probe, 1);
 });
 
-test('tracker: activity triggers a fetch, at most once per interval', async () => {
-  const h = harness({ fetchImpl: () => usage(10) });
+test('tracker: activity triggers a probe, at most once per 5 minutes', async () => {
+  const h = harness({ probeImpl: () => usage(10) });
   await h.tracker.tick();
-  h.clock.t += 30_000; h.activity = h.clock.t - 1000; // used Claude, but interval (120 s) not over
+  h.clock.t += 100_000; h.activity = h.clock.t - 1000; // used Claude, but the interval is not over
   await h.tracker.tick();
-  assert.strictEqual(h.calls.fetch, 1);
-  h.clock.t += 100_000; h.activity = h.clock.t - 1000;
+  assert.strictEqual(h.calls.probe, 1);
+  h.clock.t += 250_000; h.activity = h.clock.t - 1000;
   await h.tracker.tick();
-  assert.strictEqual(h.calls.fetch, 2);
+  assert.strictEqual(h.calls.probe, 2);
 });
 
-test('tracker: fresh local data suppresses the activity fetch', async () => {
-  const h = harness({ fetchImpl: () => usage(10) });
+test('tracker: heartbeat after 30 minutes without activity', async () => {
+  const h = harness({ probeImpl: () => usage(10) });
   await h.tracker.tick();
-  h.clock.t += 200_000;
-  h.local = { usage: usage(30), at: h.clock.t - 5000 };
-  h.activity = h.clock.t - 8000;
+  h.clock.t += 1_801_000;
   await h.tracker.tick();
-  await h.tracker.tick();
-  assert.strictEqual(h.calls.fetch, 1);
-  assert.strictEqual(h.tracker.usage.session.percent, 30);
+  assert.strictEqual(h.calls.probe, 2);
 });
 
-test('tracker: heartbeat after 15 minutes without activity', async () => {
-  const h = harness({ fetchImpl: () => usage(10) });
+test('tracker: a failure dims the numbers, waits, and reports status', async () => {
+  const h = harness({ probeImpl: () => { throw new Error('Claude Code not found'); } });
   await h.tracker.tick();
-  h.clock.t += 901_000;
-  await h.tracker.tick();
-  assert.strictEqual(h.calls.fetch, 2);
-});
-
-test('tracker: a 429 waits as told, doubles the interval, blocks manual refresh', async () => {
-  const h = harness({ fetchImpl: limited });
-  await h.tracker.tick();
-  assert.strictEqual(h.store.banUntil, h.clock.t + 3_600_000);
-  assert.strictEqual(h.tracker.interval, 240_000);
   assert.ok(h.tracker.lines().stale);
-  h.clock.t += 400_000; h.activity = h.clock.t - 1000;
+  assert.strictEqual(h.tracker.statusText(), 'Claude Code not found, install it or open the Claude app');
+  h.clock.t += 30_000; h.activity = h.clock.t;
   await h.tracker.tick();
+  assert.strictEqual(h.calls.probe, 1); // still in the back-off
   await h.tracker.refreshNow();
-  assert.strictEqual(h.calls.fetch, 1);
-  assert.match(h.tracker.statusText(), /^Rate limited, trying again at \d\d:\d\d$/);
+  assert.strictEqual(h.calls.probe, 1); // manual refresh is limited to once a minute
 });
 
-test('tracker: 8 successes shrink the interval again', async () => {
-  const h = harness({ fetchImpl: () => usage(10) });
-  h.tracker.interval = 480_000;
-  for (let i = 0; i < 8; i++) { h.clock.t += 1_000_000; await h.tracker.fetchNow(); }
-  assert.strictEqual(h.tracker.interval, 240_000);
-});
-
-test('tracker: cached numbers show as stale and a restart during a ban makes no request', async () => {
+test('tracker: cached numbers show as stale until a probe works', async () => {
   const clock = { t: 5_000_000_000_000 };
-  const store = { cache: usage(42), banUntil: clock.t + 1_000_000 };
-  let fetched = 0;
-  const t = new Tracker({ io: { now: () => clock.t, readLocal: () => null, activityAt: () => clock.t, fetchEndpoint: async () => { fetched++; return usage(1); }, log() {} }, store, save() {} });
+  const store = { cache: usage(42) };
+  const t = new Tracker({ io: { now: () => clock.t, readLocal: () => null, activityAt: () => clock.t, probe: async () => usage(1), log() {} }, store, save() {} });
   assert.ok(t.lines().stale);
   await t.tick();
-  assert.strictEqual(fetched, 0);
+  assert.ok(!t.lines().stale);
+  assert.strictEqual(t.usage.session.percent, 1);
 });
 
 test('tracker: status text', async () => {
-  const h = harness({ fetchImpl: () => usage(10) });
+  const h = harness({ probeImpl: () => usage(10) });
   assert.strictEqual(h.tracker.statusText(), 'Waiting for data');
   await h.tracker.tick();
   assert.match(h.tracker.statusText(), /^Updated \d\d:\d\d$/);
-  const h2 = harness({ fetchImpl: () => { throw new Error('no Claude Code login found (ENOENT)'); } });
+  const h2 = harness({ probeImpl: () => { throw new Error('no usage in the answer, is Claude Code signed in?'); } });
   await h2.tracker.tick();
-  assert.strictEqual(h2.tracker.statusText(), 'Sign in to Claude Code to see your numbers');
+  assert.match(h2.tracker.statusText(), /^Couldn't read usage, trying again at \d\d:\d\d$/);
 });

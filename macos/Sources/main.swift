@@ -53,82 +53,101 @@ enum Fmt {
         return (line("S", usage.session, now: now, width: w, remaining: session),
                 line("W", usage.week, now: now, width: w, remaining: week))
     }
-
-    static func parseDate(_ s: String) -> Date? {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
-    }
 }
 
-// MARK: - Fetching (same endpoint Claude Code's /usage uses)
+// MARK: - Probe: ask Claude Code itself (official client, no token handling, no usage endpoint)
 
 enum FetchError: Error, CustomStringConvertible {
-    case noToken, http(Int), rateLimited(retryAfter: TimeInterval?), badResponse(String), network(String)
+    case noClaude, failed(String), badResponse(String)
     var description: String {
         switch self {
-        case .noToken: return "no Claude Code login in Keychain"
-        case .http(let c): return "HTTP \(c)"
-        case .rateLimited: return "HTTP 429"
+        case .noClaude: return "Claude Code not found"
+        case .failed(let m): return m
         case .badResponse(let m): return "unexpected response: \(m)"
-        case .network(let m): return "network: \(m)"
         }
     }
 }
 
-enum Source {
-    /// Read the Claude Code OAuth token on demand. Never stored or logged.
-    static func token() -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let oauth = json["claudeAiOauth"] as? [String: Any],
-              let token = oauth["accessToken"] as? String else { return nil }
-        return token
+/// A one-token headless Claude Code call (about 1,700 input tokens, a fraction of a cent) reports the current
+/// five-hour and seven-day utilization in its `rate_limit_event`. Claude Code handles its own login and refreshes it.
+enum Probe {
+    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/usage-widget/probe")
+
+    /// Apps started from Finder have no shell PATH, so look in the usual places, including the copies that the
+    /// Claude desktop app and the VS Code extension bundle.
+    static func findClaude() -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        var candidates = [home.appendingPathComponent(".local/bin/claude"), home.appendingPathComponent(".claude/local/claude"),
+                          URL(fileURLWithPath: "/opt/homebrew/bin/claude"), URL(fileURLWithPath: "/usr/local/bin/claude")]
+        for entry in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+            candidates.append(URL(fileURLWithPath: String(entry)).appendingPathComponent("claude"))
+        }
+        if let hit = candidates.first(where: { fm.isExecutableFile(atPath: $0.path) }) { return hit }
+
+        func bundled(in root: URL, newestFirst: Bool) -> URL? {
+            guard let versions = try? fm.contentsOfDirectory(atPath: root.path) else { return nil }
+            let ordered = versions.sorted { $0.compare($1, options: .numeric) == (newestFirst ? .orderedDescending : .orderedAscending) }
+            for v in ordered {
+                let base = root.appendingPathComponent(v)
+                guard let walker = fm.enumerator(at: base, includingPropertiesForKeys: [.isRegularFileKey]) else { continue }
+                for case let f as URL in walker where f.lastPathComponent == "claude" && fm.isExecutableFile(atPath: f.path) {
+                    if (try? f.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true { return f }
+                }
+            }
+            return nil
+        }
+        if let hit = bundled(in: home.appendingPathComponent("Library/Application Support/Claude/claude-code"), newestFirst: true) { return hit }
+        let ext = home.appendingPathComponent(".vscode/extensions")
+        if let names = try? fm.contentsOfDirectory(atPath: ext.path) {
+            for n in names.sorted(by: { $0.compare($1, options: .numeric) == .orderedDescending }) where n.hasPrefix("anthropic.claude-code") {
+                if let walker = fm.enumerator(at: ext.appendingPathComponent(n), includingPropertiesForKeys: nil) {
+                    for case let f as URL in walker where f.lastPathComponent == "claude" && fm.isExecutableFile(atPath: f.path) { return f }
+                }
+            }
+        }
+        return nil
     }
+
+    static let arguments = ["-p", ".", "--model", "haiku", "--output-format", "stream-json", "--verbose",
+                            "--no-session-persistence", "--tools", "", "--system-prompt", "Reply with one character.",
+                            "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "project,local"]
 
     static func parse(_ data: Data) -> Result<Usage, FetchError> {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return .failure(.badResponse("not JSON"))
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  o["type"] as? String == "rate_limit_event",
+                  let info = o["rate_limit_info"] as? [String: Any],
+                  let windows = info["unifiedWindows"] as? [String: Any] else { continue }
+            func limit(_ key: String) -> Limit? {
+                guard let w = windows[key] as? [String: Any], let u = (w["utilization"] as? NSNumber)?.doubleValue else { return nil }
+                return Limit(percent: u * 100, resetsAt: (w["resetsAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) })
+            }
+            let usage = Usage(session: limit("five_hour"), week: limit("seven_day"))
+            if usage.session != nil || usage.week != nil { return .success(usage) }
         }
-        func limit(_ key: String) -> Limit? {
-            guard let o = root[key] as? [String: Any], let u = (o["utilization"] as? NSNumber)?.doubleValue else { return nil }
-            return Limit(percent: u, resetsAt: (o["resets_at"] as? String).flatMap(Fmt.parseDate))
-        }
-        let usage = Usage(session: limit("five_hour"), week: limit("seven_day"))
-        if usage.session == nil && usage.week == nil {
-            return .failure(.badResponse("keys: \(root.keys.sorted().joined(separator: ","))"))
-        }
-        return .success(usage)
+        return .failure(.badResponse("no usage in the answer, is Claude Code signed in?"))
     }
 
-    static func fetch(_ done: @escaping (Result<Usage, FetchError>) -> Void) {
+    static func run(_ done: @escaping (Result<Usage, FetchError>) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            guard let token = token() else { return done(.failure(.noToken)) }
-            var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!, timeoutInterval: 15)
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-            req.setValue("usage-widget/1.0", forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: req) { data, resp, err in
-                if let err { return done(.failure(.network(err.localizedDescription))) }
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if code == 429 {
-                    let ra = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init)
-                    return done(.failure(.rateLimited(retryAfter: ra)))
-                }
-                guard code == 200, let data else { return done(.failure(.http(code))) }
-                done(parse(data))
-            }.resume()
+            guard let bin = findClaude() else { return done(.failure(.noClaude)) }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let p = Process()
+            p.executableURL = bin
+            p.arguments = arguments
+            p.currentDirectoryURL = dir
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            p.standardInput = FileHandle.nullDevice
+            do { try p.run() } catch { return done(.failure(.failed("could not start Claude Code: \(error.localizedDescription)"))) }
+            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: killer)
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            killer.cancel()
+            done(parse(data))
         }
     }
 }
@@ -157,7 +176,7 @@ enum Local {
     }
 }
 
-// MARK: - Log (errors only, never the token): ~/Library/Logs/UsageWidget.log
+// MARK: - Log (errors only): ~/Library/Logs/UsageWidget.log
 
 enum Log {
     static let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/UsageWidget.log")
@@ -175,7 +194,7 @@ enum Log {
     }
 }
 
-// MARK: - Last good values, so a restart or a rate limit never leaves the widget empty
+// MARK: - Last good values, so a restart never leaves the widget empty
 
 enum Cache {
     static let key = "lastUsage"
@@ -244,42 +263,43 @@ if args.contains("--selftest") {
     check("align nil s", alignedNil.session, "S:   – % –")
     check("align nil w", alignedNil.week, "W: 100 % –")
     check("line nil", Fmt.line("W", nil, now: now, remaining: Fmt.week), "W: – % –")
-    check("date frac", String(Fmt.parseDate("2025-11-04T04:59:59.943648+00:00") != nil), "true")
-    check("date plain", String(Fmt.parseDate("2025-11-04T04:59:59Z") != nil), "true")
-    let sample = #"{"five_hour":{"utilization":6.0,"resets_at":"2025-11-04T04:59:59.943648+00:00"},"seven_day":{"utilization":35.0,"resets_at":null},"other":null}"#
-    if case .success(let u) = Source.parse(Data(sample.utf8)) {
-        check("parse s", "\(u.session?.percent ?? -1)", "6.0")
-        check("parse w nil reset", String(u.week?.resetsAt == nil), "true")
-    } else { failed += 1; print("FAIL parse") }
+    let event = [#"{"type":"system"}"#,
+                 #"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.13,"resetsAt":1796519400,"status":"allowed"},"seven_day":{"utilization":0.36,"resetsAt":1796932800,"status":"allowed"}}}}"#,
+                 #"{"type":"result"}"#].joined(separator: "\n")
+    if case .success(let u) = Probe.parse(Data(event.utf8)) {
+        check("probe s", String(Int(u.session?.percent.rounded() ?? -1)), "13")
+        check("probe w", String(Int(u.week?.percent.rounded() ?? -1)), "36")
+        check("probe reset", String(Int(u.week?.resetsAt?.timeIntervalSince1970 ?? 0)), "1796932800")
+    } else { failed += 1; print("FAIL probe parse") }
+    if case .success = Probe.parse(Data(#"{"type":"result","is_error":true}"#.utf8)) { failed += 1; print("FAIL probe parse accepted garbage") }
     do {
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         func at(_ s: Double) -> Date { t0.addingTimeInterval(s) }
         var p = Pacer()
         check("pacer starts with a heartbeat fetch", String(p.shouldFetch(now: at(0), dataAt: .distantPast, activity: nil)), "true")
         p.attempted(now: at(0)); p.succeeded()
-        check("no activity, no fetch", String(p.shouldFetch(now: at(300), dataAt: at(0), activity: nil)), "false")
-        check("activity inside interval waits", String(p.shouldFetch(now: at(60), dataAt: at(0), activity: at(50))), "false")
-        check("activity after interval fetches", String(p.shouldFetch(now: at(130), dataAt: at(0), activity: at(100))), "true")
-        check("fresh local data suppresses the fetch", String(p.shouldFetch(now: at(200), dataAt: at(195), activity: at(190))), "false")
-        check("heartbeat after 15 min", String(p.shouldFetch(now: at(901), dataAt: at(0), activity: nil)), "true")
-        let wait = p.failed(now: at(1000), rateLimited: true, retryAfter: 3600)
-        check("429 wait honors Retry-After", String(Int(wait)), "3600")
-        check("429 doubles the interval", String(Int(p.interval)), "240")
-        check("ban blocks activity fetches", String(p.shouldFetch(now: at(2000), dataAt: at(0), activity: at(1900))), "false")
-        check("manual refresh blocked in ban", String(p.canRefreshManually(now: at(2000))), "false")
-        check("ban ends", String(p.shouldFetch(now: at(4700), dataAt: at(0), activity: at(4600))), "true")
-        p.attempted(now: at(4700))
-        for _ in 0..<8 { p.succeeded() }
-        check("8 successes halve the interval", String(Int(p.interval)), "120")
+        check("no activity, no fetch", String(p.shouldFetch(now: at(600), dataAt: at(0), activity: nil)), "false")
+        check("activity inside interval waits", String(p.shouldFetch(now: at(200), dataAt: at(0), activity: at(150))), "false")
+        check("activity after interval fetches", String(p.shouldFetch(now: at(310), dataAt: at(0), activity: at(300))), "true")
+        check("fresh local data suppresses the fetch", String(p.shouldFetch(now: at(400), dataAt: at(395), activity: at(390))), "false")
+        check("heartbeat after 30 min", String(p.shouldFetch(now: at(1801), dataAt: at(0), activity: nil)), "true")
+        p.attempted(now: at(2000))
+        let wait = p.failed(now: at(2002))
+        check("first failure waits a minute", String(Int(wait)), "60")
+        check("failure blocks an immediate retry", String(p.shouldFetch(now: at(2030), dataAt: at(0), activity: at(2020))), "false")
+        check("manual refresh limited to once a minute", String(p.canRefreshManually(now: at(2030))), "false")
+        check("manual refresh allowed after a minute", String(p.canRefreshManually(now: at(2070))), "true")
+        check("retry waits for the interval", String(p.shouldFetch(now: at(2100), dataAt: at(0), activity: at(2090))), "false")
+        check("retry after the interval with activity", String(p.shouldFetch(now: at(2310), dataAt: at(0), activity: at(2300))), "true")
     }
     print(failed == 0 ? "selftest ok" : "selftest FAILED (\(failed))")
     exit(failed == 0 ? 0 : 1)
 }
 
 if args.contains("--probe") {
-    // One live fetch, prints the two lines. Triggers the Keychain prompt on first run.
+    // One live probe through Claude Code (a tiny real request), prints the two lines.
     let sem = DispatchSemaphore(value: 0)
-    Source.fetch { result in
+    Probe.run { result in
         switch result {
         case .success(let u):
             let now = Date()
@@ -304,18 +324,20 @@ if let i = args.firstIndex(of: "--login") {
     exit(0)
 }
 
-// MARK: - Pacing: when to ask the endpoint
+// MARK: - Pacing: when to probe
 
 /// Claude Code writes a transcript on every message, whichever app or editor runs it (desktop app, VS Code, terminal).
 /// The newest write is the last time Claude was used, so usage only needs a fresh look after that.
 enum Activity {
     static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+    /// The probe's own working folder, in the way Claude Code names project folders. Never counts as activity.
+    static let probeProject = String(Probe.dir.path.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
 
     static func newest() -> Date? {
         let fm = FileManager.default
         guard let projects = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
         var newest: Date?
-        for project in projects {
+        for project in projects where project.lastPathComponent != probeProject {
             let keys: [URLResourceKey] = [.contentModificationDateKey]
             guard let files = try? fm.contentsOfDirectory(at: project, includingPropertiesForKeys: keys) else { continue }
             for f in files where f.pathExtension == "jsonl" {
@@ -326,60 +348,44 @@ enum Activity {
     }
 }
 
-/// The endpoint rate-limits hard and publishes no limit, so the widget adapts: it asks only after Claude was used
-/// (at most once per `interval`), plus a slow heartbeat for usage elsewhere (phone, web). A 429 doubles `interval`
-/// and starts a wait; steady successes shrink it again.
+/// Each probe is a small real request, so ask only after Claude was used (at most every 5 minutes), plus a slow
+/// heartbeat for usage elsewhere (phone, web). Failures back off for a minute, then two, up to ten.
 struct Pacer {
-    static let base: TimeInterval = 120
-    static let heartbeat: TimeInterval = 900
-    static let maxInterval: TimeInterval = 1800
+    static let interval: TimeInterval = 300
+    static let heartbeat: TimeInterval = 1800
 
-    var interval: TimeInterval = Pacer.base
-    var banUntil = Date.distantPast
-    var nextFetch = Date.distantPast // error back-off and in-flight guard
+    var nextFetch = Date.distantPast // failure back-off and in-flight guard
     var lastAttempt = Date.distantPast
-    var successStreak = 0
     var failures = 0
 
-    /// `dataAt`: when the numbers on screen were measured. `activity` is only evaluated when everything else allows a fetch.
+    /// `dataAt`: when the numbers on screen were measured. `activity` is only evaluated when everything else allows a probe.
     func shouldFetch(now: Date, dataAt: Date, activity: @autoclosure () -> Date?) -> Bool {
-        if now < banUntil || now < nextFetch { return false }
+        if now < nextFetch { return false }
         let last = max(lastAttempt, dataAt)
-        if now.timeIntervalSince(lastAttempt) >= interval, let a = activity(), a > last.addingTimeInterval(10) { return true }
+        if now.timeIntervalSince(lastAttempt) >= Pacer.interval, let a = activity(), a > last.addingTimeInterval(10) { return true }
         return now.timeIntervalSince(last) >= Pacer.heartbeat
     }
 
     mutating func attempted(now: Date) {
         lastAttempt = now
-        nextFetch = now.addingTimeInterval(20)
+        nextFetch = now.addingTimeInterval(90) // a probe takes a few seconds, up to 60 s at worst
     }
 
     mutating func succeeded() {
         failures = 0
         nextFetch = .distantPast
-        successStreak += 1
-        if successStreak >= 8, interval > Pacer.base {
-            interval = max(Pacer.base, interval / 2)
-            successStreak = 0
-        }
     }
 
     /// Returns how long to wait before the next try.
-    mutating func failed(now: Date, rateLimited: Bool, retryAfter: TimeInterval?) -> TimeInterval {
+    mutating func failed(now: Date) -> TimeInterval {
         failures += 1
-        successStreak = 0
-        var wait = min(120, 30 * Double(failures)) // other errors: retry soon, requests are cheap
-        if rateLimited {
-            interval = min(Pacer.maxInterval, max(Pacer.base, interval) * 2)
-            wait = max(wait, 300, retryAfter ?? 0)
-            banUntil = now.addingTimeInterval(wait)
-        }
+        let wait = min(600, 60 * Double(failures))
         nextFetch = now.addingTimeInterval(wait)
         return wait
     }
 
     func canRefreshManually(now: Date) -> Bool {
-        now >= banUntil && now.timeIntervalSince(lastAttempt) > 60
+        now.timeIntervalSince(lastAttempt) > 60
     }
 }
 
@@ -412,14 +418,7 @@ final class Controller: NSObject, NSWindowDelegate {
     var inFlight = false
     var dataAt = Date.distantPast // when the numbers on screen were measured
     let originKey = "windowOrigin"
-    var pacer: Pacer = {
-        var p = Pacer()
-        let d = UserDefaults.standard
-        p.banUntil = Date(timeIntervalSince1970: d.double(forKey: "banUntil")) // wait survives restarts
-        let i = d.double(forKey: "pollInterval")
-        if i >= Pacer.base { p.interval = min(i, Pacer.maxInterval) }
-        return p
-    }()
+    var pacer = Pacer()
     var activity: NSObjectProtocol?
 
     static func makeLabel() -> Label {
@@ -525,8 +524,7 @@ final class Controller: NSObject, NSWindowDelegate {
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.tick() }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, Date() >= self.pacer.banUntil else { return }
-            self.pacer.nextFetch = Date().addingTimeInterval(5) // look again soon after wake, unless in a rate-limit wait
+            self?.pacer.nextFetch = Date().addingTimeInterval(5) // look again soon after wake
         }
         tick()
     }
@@ -542,7 +540,7 @@ final class Controller: NSObject, NSWindowDelegate {
             let now = Date()
             usage = Usage(session: Limit(percent: 13, resetsAt: now.addingTimeInterval(2 * 3600 + 1800)),
                           week: Limit(percent: 20, resetsAt: now.addingTimeInterval(3 * 86400 + 7200)))
-        } else if let local = Local.read(), local.at > dataAt {
+        } else if let local = Local.read(), local.at > dataAt, Date().timeIntervalSince(local.at) < 1800 { // an old file is not fresh data
             usage = local.usage; dataAt = local.at; stale = false
             Cache.save(local.usage)
         } else if !inFlight, pacer.shouldFetch(now: Date(), dataAt: dataAt, activity: Activity.newest()) {
@@ -554,7 +552,7 @@ final class Controller: NSObject, NSWindowDelegate {
     func fetchNow() {
         inFlight = true
         pacer.attempted(now: Date())
-        Source.fetch { [weak self] result in
+        Probe.run { [weak self] result in
             DispatchQueue.main.async { self?.handle(result) }
         }
     }
@@ -563,20 +561,15 @@ final class Controller: NSObject, NSWindowDelegate {
         inFlight = false
         switch result {
         case .success(let u):
-            if pacer.failures > 0 { Log.write("fetch ok again after \(pacer.failures) failure(s)") }
+            if pacer.failures > 0 { Log.write("probe ok again after \(pacer.failures) failure(s)") }
             usage = u; stale = false; lastError = nil; dataAt = Date()
             Cache.save(u)
             pacer.succeeded()
         case .failure(let e):
             stale = true; lastError = e
-            var limited = false, retryAfter: TimeInterval?
-            if case .rateLimited(let ra) = e { limited = true; retryAfter = ra }
-            let wait = pacer.failed(now: Date(), rateLimited: limited, retryAfter: retryAfter) // keep last values, dimmed
-            Log.write("fetch failed (#\(pacer.failures)): \(e); next try in \(Int(wait)) s, interval \(Int(pacer.interval)) s")
+            let wait = pacer.failed(now: Date()) // keep last values, dimmed
+            Log.write("probe failed (#\(pacer.failures)): \(e); next try in \(Int(wait)) s")
         }
-        let d = UserDefaults.standard
-        d.set(pacer.banUntil.timeIntervalSince1970, forKey: "banUntil")
-        d.set(pacer.interval, forKey: "pollInterval")
         render()
     }
 
@@ -623,9 +616,8 @@ extension Controller: NSMenuDelegate {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
         if demo { return "Demo numbers" }
-        if case .noToken? = lastError { return "Sign in to Claude Code to see your numbers" }
-        if now < pacer.banUntil { return "Rate limited, trying again at \(f.string(from: pacer.banUntil))" }
-        if lastError != nil { return "Can't reach Claude, trying again soon" }
+        if case .noClaude? = lastError { return "Claude Code not found, install it or open the Claude app" }
+        if lastError != nil { return "Couldn't read usage, trying again at \(f.string(from: pacer.nextFetch))" }
         if dataAt > .distantPast { return "Updated \(f.string(from: dataAt))" }
         return "Waiting for data"
     }

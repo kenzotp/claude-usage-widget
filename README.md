@@ -8,7 +8,7 @@ Unofficial, not affiliated with Anthropic.
 
 ## macOS
 
-Native Swift. Needs macOS 14 or newer (the glass look needs 26), the Xcode Command Line Tools, and Claude Code signed in.
+Native Swift. Needs macOS 14 or newer (the glass look needs 26), the Xcode Command Line Tools, and Claude Code signed in. The Claude desktop app includes Claude Code.
 
 ```bash
 git clone https://github.com/kenzotp/claude-usage-widget.git
@@ -28,23 +28,23 @@ npm install
 npm start
 ```
 
-It has a translucent fill instead of glass. Drag to move it, right-click for the menu. It reads your Claude Code login from `~/.claude/.credentials.json`.
+It has a translucent fill instead of glass. Drag to move it, right-click for the menu.
 
 ## Where the numbers come from
 
-Claude Code in the terminal can pass your usage to a status-line command, which needs no network and is the fastest source. Add this to `~/.claude/settings.json`, using the script for your system from the `hooks` folder (`statusline-hook.sh` on macOS and Linux, `statusline-hook.ps1` on Windows):
+The widget asks Claude Code itself. After you used Claude, at most every 5 minutes, it runs one tiny headless request (about 1,700 tokens, a fraction of a cent) and reads the usage Claude Code reports. That works for the desktop app, VS Code and the terminal, and needs no extra login. While Claude is idle it checks every 30 minutes.
+
+Right-click the widget to see when the numbers were last updated, or why they are old.
+
+### Status-line hook (optional)
+
+In a terminal session, Claude Code can pass your usage to a status-line command for free. Add this to `~/.claude/settings.json`, using the script for your system from the `hooks` folder (`statusline-hook.sh` on macOS and Linux, `statusline-hook.ps1` on Windows, started with `powershell -NoProfile -File`):
 
 ```json
 "statusLine": { "type": "command", "command": "/path/to/claude-usage-widget/hooks/statusline-hook.sh" }
 ```
 
-On macOS, `install.sh` also copies the script to `~/.local/share/usage-widget/statusline-hook.sh`. On Windows, start the command with `powershell -NoProfile -File`.
-
-It updates after each message in a terminal session, but not in the desktop app. Anthropic documents the field for Pro, Max and Ultra plans. It also appeared on a Team plan.
-
-Without the hook, the widget asks Anthropic's usage endpoint, using your Claude Code login. It asks right after you used Claude, whether that was the desktop app, VS Code or the terminal, at most every 2 minutes, plus a slow check every 15 minutes. That endpoint rate-limits hard, so the widget slows itself down after a rejection, waits as long as the server says and dims stale numbers.
-
-Right-click the widget to see why the numbers are old.
+On macOS, `install.sh` also copies the script to `~/.local/share/usage-widget/statusline-hook.sh`. The desktop app does not run status lines, so this helps terminal users only.
 
 ## Uninstall
 

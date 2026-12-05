@@ -14,7 +14,7 @@ const logFile = path.join(app.getPath('userData'), 'usage-widget.log');
 function loadState() {
   try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return {}; }
 }
-const state = loadState(); // { cache, banUntil, pos: {x, y} }
+const state = loadState(); // { cache, pos: {x, y} }
 function saveState() {
   try { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify(state)); } catch {}
 }
@@ -105,7 +105,7 @@ app.whenReady().then(() => {
   if (process.platform === 'darwin') app.dock.hide();
   if (!DEMO) {
     tracker = new Tracker({
-      io: { now: Date.now, readLocal: sources.readLocal, activityAt: sources.activityAt, fetchEndpoint: sources.fetchEndpoint, log },
+      io: { now: Date.now, readLocal: sources.readLocal, activityAt: sources.activityAt, probe: sources.probe, log },
       store: state,
       save: saveState,
     });

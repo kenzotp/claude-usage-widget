@@ -282,7 +282,8 @@ if args.contains("--selftest") {
         check("activity inside interval waits", String(p.shouldFetch(now: at(200), dataAt: at(0), activity: at(150))), "false")
         check("activity after interval fetches", String(p.shouldFetch(now: at(310), dataAt: at(0), activity: at(300))), "true")
         check("fresh local data suppresses the fetch", String(p.shouldFetch(now: at(400), dataAt: at(395), activity: at(390))), "false")
-        check("heartbeat after 30 min", String(p.shouldFetch(now: at(1801), dataAt: at(0), activity: nil)), "true")
+        check("no heartbeat before 15 min", String(p.shouldFetch(now: at(899), dataAt: at(0), activity: nil)), "false")
+        check("heartbeat after 15 min", String(p.shouldFetch(now: at(901), dataAt: at(0), activity: nil)), "true")
         p.attempted(now: at(2000))
         let wait = p.failed(now: at(2002))
         check("first failure waits a minute", String(Int(wait)), "60")
@@ -349,10 +350,10 @@ enum Activity {
 }
 
 /// Each probe is a small real request, so ask only after Claude was used (at most every 5 minutes), plus a slow
-/// heartbeat for usage elsewhere (phone, web). Failures back off for a minute, then two, up to ten.
+/// heartbeat (15 min) for usage elsewhere (phone, web). Failures back off for a minute, then two, up to ten.
 struct Pacer {
     static let interval: TimeInterval = 300
-    static let heartbeat: TimeInterval = 1800
+    static let heartbeat: TimeInterval = 900
 
     var nextFetch = Date.distantPast // failure back-off and in-flight guard
     var lastAttempt = Date.distantPast

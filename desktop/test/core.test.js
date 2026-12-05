@@ -115,10 +115,10 @@ test('tracker: activity triggers a probe, at most once per 5 minutes', async () 
   assert.strictEqual(h.calls.probe, 2);
 });
 
-test('tracker: heartbeat after 30 minutes without activity', async () => {
+test('tracker: heartbeat after 15 minutes without activity', async () => {
   const h = harness({ probeImpl: () => usage(10) });
   await h.tracker.tick();
-  h.clock.t += 1_801_000;
+  h.clock.t += 901_000;
   await h.tracker.tick();
   assert.strictEqual(h.calls.probe, 2);
 });

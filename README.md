@@ -32,7 +32,7 @@ It has a translucent fill instead of glass. Drag to move it, right-click for the
 
 ## Where the numbers come from
 
-The widget asks Claude Code itself. After you used Claude, at most every 5 minutes, it runs one tiny headless request (about 1,700 tokens, a fraction of a cent) and reads the usage Claude Code reports. That works for the desktop app, VS Code and the terminal, and needs no extra login. While Claude is idle it checks every 30 minutes.
+The widget asks Claude Code itself. After you used Claude, at most every 5 minutes, it runs one tiny headless request (about 1,700 tokens, a fraction of a cent) and reads the usage Claude Code reports. That works for the desktop app, VS Code and the terminal, and needs no extra login. While Claude is idle it checks every 15 minutes.
 
 Right-click the widget to see when the numbers were last updated, or why they are old.
 

@@ -7,7 +7,7 @@
 const core = require('./core');
 
 const INTERVAL_MS = 300_000;
-const HEARTBEAT_MS = 1_800_000;
+const HEARTBEAT_MS = 900_000;
 const LOCAL_MAX_AGE_MS = 1_800_000; // an old status-line file is not fresh data
 
 class Tracker {
